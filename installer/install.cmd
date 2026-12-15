@@ -1,3 +1,16 @@
 @echo off
-echo [FsGuard] installer\install.cmd will be implemented in Stage 2.
-exit /b 0
+setlocal
+net session >nul 2>&1
+if %errorlevel% neq 0 (
+  echo [FsGuard] Requesting administrator privileges...
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs"
+  exit /b %errorlevel%
+)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" %*
+set "RC=%ERRORLEVEL%"
+echo %CMDCMDLINE% | findstr /i "/c" >nul
+if %errorlevel% equ 0 (
+  echo.
+  pause
+)
+exit /b %RC%

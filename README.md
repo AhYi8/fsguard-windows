@@ -1,8 +1,10 @@
-# FsGuard
+# FsGuard for Windows
 
 面向 Windows 的**防误操作 / 防 AI Agent 误删**多层防护套件（句柄锁 + 多语言递归删除拦截 + 信任区 + 卷影副本定时快照）。
 
-> **English Summary**: FsGuard is a multi-layered accidental-deletion safeguard for Windows (not a security sandbox). It combines an OS file-handle lock daemon (`FolderGuard`), runtime recursive-delete hooks for **Node.js**, **Python**, and **Git Bash**, a trusted-directory allowlist (`trusted.json`), audit logging, Explorer context-menu batch actions, and scheduled VSS snapshots.
+> **说明**：本项目（GitHub 仓库 `fsguard-windows`）与 `linux-immutability-tools` 的 `FsGuard` 以及 WinAbility 的商业软件 `Folder Guard` **无任何关联**。内部组件与 CLI 沿用 `FolderGuard` / `fs-guard` 命名。
+
+> **English Summary**: FsGuard for Windows is a multi-layered accidental-deletion safeguard for Windows (not a security sandbox). It combines an OS file-handle lock daemon (`FolderGuard`), runtime recursive-delete hooks for **Node.js**, **Python**, and **Git Bash**, a trusted-directory allowlist (`trusted.json`), audit logging, Explorer context-menu batch actions, and scheduled VSS snapshots. (Unrelated to `linux-immutability-tools/FsGuard` or WinAbility `Folder Guard`.)
 
 ---
 
@@ -31,12 +33,30 @@
 
 ---
 
-## 安装 / 卸载 / 升级（将于第二阶段提供）
+## 安装 / 卸载 / 升级
 
-> 安装器（`installer/install.cmd`、`installer/uninstall.cmd`）将在下一阶段实现：
-> - **一键安装**：双击 `installer/install.cmd`（支持 `-InstallDir`、`-NoVss`、`-NoHooks`）。
-> - **升级**：重复运行安装脚本，保留现有 `paths.json` 与 `trusted.json` 不覆盖。
-> - **一键卸载**：双击 `installer/uninstall.cmd`（默认保留配置与审计日志到备份目录，传入 `-Purge` 彻底清理）。
+### 一键安装
+双击 `installer\install.cmd`（自动触发 UAC 提权），或在管理员 PowerShell 中运行：
+
+```powershell
+.\installer\install.ps1                          # 默认安装到 C:\ProgramData\FsGuardSuite
+.\installer\install.ps1 -InstallDir D:\FsGuard   # 自定义安装目录
+.\installer\install.ps1 -NoVss                   # 不注册每小时 VSS 快照任务
+.\installer\install.ps1 -NoHooks                 # 仅安装 FolderGuard 句柄锁，不改语言环境变量
+```
+
+### 升级（保留已有配置）
+直接再次运行 `install.cmd` 或 `install.ps1`：
+- 已存在的 `paths.json` 与 `trusted.json` **不会被覆盖**；
+- 环境变量与 `PATH` 仅幂等追加，不产生重复条目。
+
+### 一键卸载
+双击 `installer\uninstall.cmd`，或在管理员 PowerShell 中运行：
+
+```powershell
+.\installer\uninstall.ps1         # 默认将 paths.json / trusted.json / audit.log 备份至 %USERPROFILE%\FsGuard-backup-<日期>\
+.\installer\uninstall.ps1 -Purge  # 彻底清理全部文件，不保留配置备份
+```
 
 ### 截图占位
 <!-- TODO: 在发布阶段补充 Explorer 右键菜单与弹窗拦截截图 -->
