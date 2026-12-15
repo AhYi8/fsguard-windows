@@ -1,0 +1,28 @@
+# Runtime configs & state (never commit personal paths)
+paths.json
+trusted.json
+state.json
+*.tmp.*
+*.bak
+
+# Logs & locks
+*.log
+*.log.*
+*.lock
+menu-last-summary.txt
+
+# Backups & temp artifacts
+backup/
+tmp/
+dist/
+*.zip
+*.sha256
+
+# Python / Node / OS
+__pycache__/
+*.py[cod]
+node_modules/
+.DS_Store
+Thumbs.db
+desktop.ini
+.fs-guard-lock

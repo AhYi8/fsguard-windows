@@ -1,0 +1,22 @@
+[
+  {
+    "path": "%USERPROFILE%",
+    "enabled": true
+  },
+  {
+    "path": "%USERPROFILE%\\Desktop",
+    "enabled": true
+  },
+  {
+    "path": "%USERPROFILE%\\Documents",
+    "enabled": true
+  },
+  {
+    "path": "%USERPROFILE%\\Downloads",
+    "enabled": true
+  },
+  {
+    "path": "%ProgramData%\\FsGuardSuite",
+    "enabled": true
+  }
+]
