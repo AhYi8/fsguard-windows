@@ -9,6 +9,53 @@
 
 $ErrorActionPreference = 'Continue'
 
+function Assert-SafeUninstallDir([string]$dirPath) {
+  if ([string]::IsNullOrWhiteSpace($dirPath)) { throw "InstallDir 不能为空" }
+  $full = [System.IO.Path]::GetFullPath($dirPath.Trim()).TrimEnd('\', '/')
+  $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
+  if ($full -ieq $root -or [string]::IsNullOrWhiteSpace($root)) {
+    throw "拒绝卸载磁盘根目录: $dirPath"
+  }
+  $rel = $full.Substring($root.Length).TrimStart('\', '/')
+  $segments = @($rel -split '[\\/]' | Where-Object { $_ -ne '' })
+  if ($segments.Count -lt 2) {
+    throw "拒绝卸载路径深度少于 2 级的目录: $full"
+  }
+
+  $norm = $full.ToLowerInvariant()
+  $homeDir = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/').ToLowerInvariant()
+  if ($homeDir -and ($norm -eq $homeDir -or $homeDir.StartsWith($norm + '\'))) {
+    throw "拒绝卸载用户主目录或其祖先: $full"
+  }
+
+  $forbiddenExact = @(
+    $env:SystemRoot,
+    $env:ProgramFiles,
+    ${env:ProgramFiles(x86)},
+    $env:ProgramData
+  ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
+    [System.IO.Path]::GetFullPath($_).TrimEnd('\', '/').ToLowerInvariant()
+  }
+  if ($forbiddenExact -contains $norm) {
+    throw "拒绝卸载系统受保护目录本身: $full"
+  }
+
+  $markerFile = Join-Path $full '.fsguard-install'
+  $daemonFile = Join-Path $full 'FolderGuard\daemon.ps1'
+  $pathsFile  = Join-Path $full 'FolderGuard\paths.json'
+  if (-not (Test-Path -LiteralPath $markerFile) -or -not (Test-Path -LiteralPath $daemonFile) -or -not (Test-Path -LiteralPath $pathsFile)) {
+    throw "目标目录缺少 FsGuard 安装标记 (.fsguard-install / FolderGuard\daemon.ps1 / FolderGuard\paths.json)，拒绝执行卸载: $full"
+  }
+  return $full
+}
+
+try {
+  $InstallDir = Assert-SafeUninstallDir $InstallDir
+} catch {
+  Write-Error "[FsGuard] 安全校验未通过: $($_.Exception.Message)"
+  exit 1
+}
+
 if (-not $SkipElevation) {
   $id = [Security.Principal.WindowsIdentity]::GetCurrent()
   $principal = New-Object Security.Principal.WindowsPrincipal($id)
@@ -115,12 +162,16 @@ if (-not [string]::IsNullOrWhiteSpace($curBash) -and ($curBash -like '*fs-guard.
   [Environment]::SetEnvironmentVariable('BASH_ENV', $null, 'User')
 }
 
-# Git Bash profile.d shim
+# Git Bash profile.d shim (restore backup if present, otherwise remove only our shim)
 $gitCmd = Get-Command git -ErrorAction SilentlyContinue
 if ($gitCmd) {
   $gitRoot = Split-Path -Parent (Split-Path -Parent $gitCmd.Source)
   $profileD = Join-Path $gitRoot 'etc\profile.d\fs-guard.sh'
-  if (Test-Path -LiteralPath $profileD) {
+  $profileDBak = Join-Path $InstallDir 'backup\profile.d_fs-guard.sh.bak'
+  if (Test-Path -LiteralPath $profileDBak) {
+    Copy-Item -LiteralPath $profileDBak -Destination $profileD -Force -ErrorAction SilentlyContinue
+    Write-Host "  已恢复原 Git Bash profile.d 文件: $profileD"
+  } elseif (Test-Path -LiteralPath $profileD) {
     $head = Get-Content -LiteralPath $profileD -Raw -ErrorAction SilentlyContinue
     if ($head -and ($head -like '*FsGuard-ProfileD-Shim*' -or $head -like '*fs-guard.sh*')) {
       Remove-Item -LiteralPath $profileD -Force -ErrorAction SilentlyContinue

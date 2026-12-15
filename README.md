@@ -38,6 +38,8 @@
 ### 一键安装
 双击 `installer\install.cmd`（自动触发 UAC 提权），或在管理员 PowerShell 中运行：
 
+> **UAC 提权提示**：请使用**当前登录的本人账户**通过 UAC 提权。若在 UAC 中切换为其他管理员账户，用户级环境变量（`NODE_OPTIONS`、`PYTHONPATH`、`BASH_ENV`、`PATH`）与 `HKCU` 右键菜单会写入到该提权账户下。
+
 ```powershell
 .\installer\install.ps1                          # 默认安装到 C:\ProgramData\FsGuardSuite
 .\installer\install.ps1 -InstallDir D:\FsGuard   # 自定义安装目录

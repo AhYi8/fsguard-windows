@@ -10,6 +10,44 @@
 
 $ErrorActionPreference = 'Stop'
 
+function Test-SafeInstallDir([string]$dirPath) {
+  if ([string]::IsNullOrWhiteSpace($dirPath)) { throw "InstallDir 不能为空" }
+  $full = [System.IO.Path]::GetFullPath($dirPath.Trim()).TrimEnd('\', '/')
+  $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
+  if ($full -ieq $root -or [string]::IsNullOrWhiteSpace($root)) {
+    throw "拒绝使用磁盘根目录作为 InstallDir: $dirPath"
+  }
+  $rel = $full.Substring($root.Length).TrimStart('\', '/')
+  $segments = @($rel -split '[\\/]' | Where-Object { $_ -ne '' })
+  if ($segments.Count -lt 2) {
+    throw "拒绝路径深度少于 2 级的 InstallDir: $full"
+  }
+
+  $norm = $full.ToLowerInvariant()
+  $homeDir = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/').ToLowerInvariant()
+  if ($homeDir) {
+    $homeNorm = $homeDir
+    if ($norm -eq $homeNorm -or $homeNorm.StartsWith($norm + '\')) {
+      throw "拒绝使用用户主目录或其祖先作为 InstallDir: $full"
+    }
+  }
+
+  $forbiddenExact = @(
+    $env:SystemRoot,
+    $env:ProgramFiles,
+    ${env:ProgramFiles(x86)},
+    $env:ProgramData
+  ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
+    [System.IO.Path]::GetFullPath($_).TrimEnd('\', '/').ToLowerInvariant()
+  }
+  if ($forbiddenExact -contains $norm) {
+    throw "拒绝使用系统受保护目录本身作为 InstallDir: $full"
+  }
+  return $full
+}
+
+$InstallDir = Test-SafeInstallDir $InstallDir
+
 if (-not $SkipElevation) {
   $id = [Security.Principal.WindowsIdentity]::GetCurrent()
   $principal = New-Object Security.Principal.WindowsPrincipal($id)
@@ -27,7 +65,23 @@ $RepoRoot       = Split-Path -Parent $PSScriptRoot
 $FolderGuardDir = Join-Path $InstallDir 'FolderGuard'
 $HooksDir       = Join-Path $InstallDir 'FsGuard'
 $PyHooksDir     = Join-Path $HooksDir 'python'
-$BackupDir      = Join-Path $InstallDir 'backup'
+  $BackupDir      = Join-Path $InstallDir 'backup'
+$MarkerFile     = Join-Path $InstallDir '.fsguard-install'
+
+# Warn if elevated user differs from interactive Explorer session user
+try {
+  $curUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $expProc = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($expProc) {
+    $owner = Invoke-CimMethod -InputObject $expProc -MethodName GetOwner -ErrorAction SilentlyContinue
+    if ($owner -and $owner.ReturnValue -eq 0 -and $owner.User) {
+      $expUser = if ($owner.Domain) { "$($owner.Domain)\$($owner.User)" } else { $owner.User }
+      if ($curUser -ine $expUser) {
+        Write-Warning "[FsGuard] 当前提权账户 ($curUser) 与桌面会话账户 ($expUser) 不一致！用户级环境变量与右键菜单将写入 $curUser。"
+      }
+    }
+  }
+} catch {}
 
 $utf8Bom   = New-Object System.Text.UTF8Encoding($true)
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -123,6 +177,13 @@ try {
   $py = [System.IO.File]::ReadAllText((Join-Path $srcHooks 'python\sitecustomize.py'), $utf8NoBom) -replace "`r`n", "`n"
   [System.IO.File]::WriteAllText((Join-Path $PyHooksDir 'sitecustomize.py'), $py, $utf8NoBom)
 
+  $markerObj = @{
+    product     = 'FsGuard for Windows'
+    version     = '0.1.0'
+    installedAt = (Get-Date).ToString('o')
+  }
+  [System.IO.File]::WriteAllText($MarkerFile, ($markerObj | ConvertTo-Json -Depth 2), $utf8Bom)
+
   Write-Host "[2/6] 初始化配置文件（升级保留已有配置）..."
   $pathsFile = Join-Path $FolderGuardDir 'paths.json'
   if (-not (Test-Path -LiteralPath $pathsFile)) {
@@ -214,8 +275,13 @@ try {
         $origState.ProfileDPath = $profileD
         if (Test-Path -LiteralPath $profileD) {
           $pBak = Join-Path $BackupDir 'profile.d_fs-guard.sh.bak'
-          Copy-Item -LiteralPath $profileD -Destination $pBak -Force
-          $origState.ProfileDBak = $pBak
+          $pHead = Get-Content -LiteralPath $profileD -Raw -ErrorAction SilentlyContinue
+          if ($pHead -and ($pHead -notlike '*FsGuard-ProfileD-Shim*')) {
+            Copy-Item -LiteralPath $profileD -Destination $pBak -Force
+            $origState.ProfileDBak = $pBak
+          } elseif (Test-Path -LiteralPath $pBak) {
+            $origState.ProfileDBak = $pBak
+          }
         }
         $origState.TouchedProfileD = $true
         $shim = "# FsGuard-ProfileD-Shim`nif [ -f `"$shPosix`" ]; then`n  . `"$shPosix`"`nfi`n"

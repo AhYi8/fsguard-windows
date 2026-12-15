@@ -47,6 +47,36 @@ $fakeDaemon = 'FsGuardTest-Daemon'
 $fakeVss    = 'FsGuardTest-VSS'
 
 try {
+  Write-Host "=== 0. Safety Validation Tests (InstallDir & Uninstall Markers) ==="
+  $unmarkedDir = Join-Path $testRoot 'unmarked_dir'
+  $unmarkedKeep = Join-Path $unmarkedDir 'keep.txt'
+  New-Item -ItemType Directory -Force -Path $unmarkedDir | Out-Null
+  [System.IO.File]::WriteAllText($unmarkedKeep, 'keep')
+
+  $partialDir = Join-Path $testRoot 'partial_dir'
+  $partialFg  = Join-Path $partialDir 'FolderGuard'
+  New-Item -ItemType Directory -Force -Path $partialFg | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $partialFg 'daemon.ps1'), '# dummy')
+  [System.IO.File]::WriteAllText((Join-Path $partialFg 'paths.json'), '[]')
+
+  foreach ($badInst in @('C:\', $env:USERPROFILE, 'C:\FsGuardShallow')) {
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$installPs1`"",'-InstallDir',"`"$badInst`"",'-DaemonTaskName',"`"$fakeDaemon`"",'-NoVss','-SkipElevation' -Wait -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $testRoot 'neg_out.txt') -RedirectStandardError (Join-Path $testRoot 'neg_err.txt')
+    Assert-True ($p.ExitCode -ne 0) "install.ps1 should reject unsafe InstallDir: $badInst"
+  }
+
+  foreach ($badUninst in @('C:\', $env:USERPROFILE, $unmarkedDir, $partialDir)) {
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$uninstallPs1`"",'-InstallDir',"`"$badUninst`"",'-DaemonTaskName',"`"$fakeDaemon`"",'-Purge','-SkipElevation' -Wait -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $testRoot 'neg_out.txt') -RedirectStandardError (Join-Path $testRoot 'neg_err.txt')
+    Assert-True ($p.ExitCode -ne 0) "uninstall.ps1 should reject unsafe/unmarked InstallDir: $badUninst"
+  }
+  Assert-True (Test-Path -LiteralPath $unmarkedKeep) "unmarked_dir keep.txt was deleted!"
+  Assert-True (Test-Path -LiteralPath (Join-Path $partialFg 'daemon.ps1')) "partial_dir daemon.ps1 was deleted!"
+  Write-Host "Safety validation checks PASSED."
+
+  Write-Host "=== 0b. Pre-existing profile.d Restore Setup ==="
+  if ($liveProfileDPath) {
+    [System.IO.File]::WriteAllText($liveProfileDPath, "# user-custom-preexisting-profile`n", (New-Object System.Text.UTF8Encoding($false)))
+  }
+
   Write-Host "=== 1. Fresh Install #1 ==="
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installPs1 -InstallDir $suiteDir -DaemonTaskName $fakeDaemon -VssTaskName $fakeVss -NoVss -SkipElevation
   Assert-True ($LASTEXITCODE -eq 0) "Install #1 failed"
@@ -90,6 +120,12 @@ try {
   Assert-True ($pathAfterUn -notlike "*$suiteDir*") "PATH still contains suiteDir"
   Assert-True ($nodeAfterUn -notlike '*node-guard.mjs*') "NODE_OPTIONS still contains node-guard.mjs"
   Assert-True ([string]::IsNullOrEmpty($bashAfterUn) -or $bashAfterUn -notlike '*fs-guard.sh*') "BASH_ENV still contains fs-guard.sh"
+  if ($liveProfileDPath) {
+    Assert-True (Test-Path -LiteralPath $liveProfileDPath) "Pre-existing profile.d file was deleted instead of restored"
+    $restoredContent = [System.IO.File]::ReadAllText($liveProfileDPath)
+    Assert-True ($restoredContent -like '*user-custom-preexisting-profile*') "Pre-existing profile.d content not restored"
+    Write-Host "Pre-existing profile.d restore check PASSED."
+  }
   Write-Host "Uninstall cleanup checks PASSED."
 
   Write-Host "=== 4. Re-install #3 + Purge Uninstall #2 ==="
