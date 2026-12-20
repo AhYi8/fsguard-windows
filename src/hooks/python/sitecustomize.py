@@ -19,6 +19,7 @@ try:
         _FOLDER_GUARD_CONFIG = os.path.join(_DATA_DIR, "paths.json")
         _FOLDER_GUARD_TRUSTED = os.path.join(_DATA_DIR, "trusted.json")
         _POPUP_SCRIPT_PATH = os.path.join(_HOOKS_DIR, "popup.ps1")
+        _FSGUARD_SCRIPT_PATH = os.path.join(_DATA_DIR, "fs-guard.ps1")
         _AUDIT_LOG_PATH = os.path.join(_HOOKS_DIR, "audit.log")
         _AUDIT_LOG_MAX_BYTES = 5 * 1024 * 1024
 
@@ -163,11 +164,42 @@ try:
             except Exception:
                 pass
 
+        def _acquire_dir_anchor(anchor_path: str):
+            if not anchor_path or os.name != "nt":
+                return None
+            try:
+                import ctypes
+                from ctypes import wintypes
+                k32 = ctypes.windll.kernel32
+                k32.CreateFileW.argtypes = [
+                    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                    wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+                ]
+                k32.CreateFileW.restype = wintypes.HANDLE
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                k32.CloseHandle.restype = wintypes.BOOL
+                h = k32.CreateFileW(anchor_path, 0x80000000, 3, None, 3, 0x02000000, None)
+                invalid = wintypes.HANDLE(-1).value
+                if h and h != invalid:
+                    return h
+            except Exception:
+                pass
+            return None
+
+        def _release_dir_anchor(handle) -> None:
+            if not handle or os.name != "nt":
+                return
+            try:
+                import ctypes
+                ctypes.windll.kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+
         def _confirm_popup(resolved: str):
             if os.environ.get("FS_GUARD_ALLOW") == "1":
-                return True, "ALLOW_ENV"
+                return True, "ALLOW_ENV", ""
             if os.environ.get("FS_GUARD_NONINTERACTIVE") == "1":
-                return False, "NONINTERACTIVE_DENY"
+                return False, "NONINTERACTIVE_DENY", ""
             timeout_ms = _get_popup_timeout_ms()
             msg = (
                 "检测到 Python shutil.rmtree 递归删除操作！\n\n"
@@ -193,16 +225,32 @@ try:
                         msg_b64,
                         "-TimeoutMs",
                         str(timeout_ms),
+                        "-TargetPath",
+                        resolved,
+                        "-FsGuardScript",
+                        _FSGUARD_SCRIPT_PATH,
                     ],
-                    stdout=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=(timeout_ms + 10000) / 1000.0,
                 )
                 if proc.returncode == 0:
-                    return True, "POPUP_ALLOW"
-                return False, "POPUP_DENY"
+                    anchor_path = ""
+                    for line in (proc.stdout or "").splitlines():
+                        if line.startswith("FSGUARD_POPUP_RESULT:"):
+                            try:
+                                parsed = json.loads(line[len("FSGUARD_POPUP_RESULT:"):])
+                                if isinstance(parsed, dict) and parsed.get("anchorPath"):
+                                    anchor_path = str(parsed["anchorPath"])
+                            except Exception:
+                                pass
+                    return True, "POPUP_ALLOW", anchor_path
+                return False, "POPUP_DENY", ""
             except Exception:
-                return False, "POPUP_DENY"
+                return False, "POPUP_DENY", ""
 
         if not getattr(shutil.rmtree, "_fs_guard_patched", False):
             _orig_rmtree = shutil.rmtree
@@ -214,14 +262,19 @@ try:
                     _write_audit_log("HARD_BLOCK", resolved)
                     raise PermissionError(f"[FsGuard] {hard_err}")
                 auto_decision = _classify_auto_allow(resolved)
+                anchor_handle = None
                 if auto_decision:
                     _write_audit_log(auto_decision, resolved)
                 else:
-                    allowed, decision = _confirm_popup(resolved)
+                    allowed, decision, anchor_path = _confirm_popup(resolved)
                     _write_audit_log(decision, resolved)
                     if not allowed:
                         raise PermissionError(f"[FsGuard] 递归删除已被拦截或用户取消: {resolved}")
-                return _orig_rmtree(path, *args, **kwargs)
+                    anchor_handle = _acquire_dir_anchor(anchor_path)
+                try:
+                    return _orig_rmtree(path, *args, **kwargs)
+                finally:
+                    _release_dir_anchor(anchor_handle)
 
             _guarded_rmtree._fs_guard_patched = True
             shutil.rmtree = _guarded_rmtree

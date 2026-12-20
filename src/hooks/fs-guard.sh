@@ -175,10 +175,16 @@ rm() {
     targets+=("$arg")
   done
 
+  local anchor_pids=()
+  local anchor_ready_files=()
+  local anchor_hold_files=()
+
   if [ "$is_recursive" -eq 1 ]; then
-    local tmp_win popup_win
+    local tmp_win popup_win anchor_win fg_script_win
     tmp_win="$(cygpath -w "${TMPDIR:-${TEMP:-/tmp}}" 2>/dev/null || printf '%s' "${TMPDIR:-${TEMP:-/tmp}}")"
     popup_win="$(cygpath -w "${_FS_GUARD_HOOKS_DIR}/popup.ps1" 2>/dev/null || printf '%s' "${_FS_GUARD_HOOKS_DIR}/popup.ps1")"
+    anchor_win="$(cygpath -w "${_FS_GUARD_HOOKS_DIR}/anchor-hold.ps1" 2>/dev/null || printf '%s' "${_FS_GUARD_HOOKS_DIR}/anchor-hold.ps1")"
+    fg_script_win="$(cygpath -w "${_FS_GUARD_DATA_DIR}/fs-guard.ps1" 2>/dev/null || printf '%s' "${_FS_GUARD_DATA_DIR}/fs-guard.ps1")"
     for t in "${targets[@]}"; do
       if [ "$t" = "/" ] || [ "$t" = "\\" ] || [ "$t" = "/*" ] || [ "$t" = "~" ]; then
         _fs_guard_audit_log "HARD_BLOCK" "$t"
@@ -219,10 +225,46 @@ rm() {
       local msg_b64
       msg_b64="$(printf '检测到 Git Bash 递归删除操作！\n\n目标路径: %s\n工作目录: %s\n进程 PID: %s\n\n是否确认允许永久删除？（%s秒无操作自动拒绝）' "$win_path" "$PWD" "$$" "$timeout_s_label" | base64 -w0 2>/dev/null || printf '检测到 Git Bash 递归删除操作！\n\n目标路径: %s\n\n是否确认允许永久删除？' "$win_path" | base64 | tr -d '\n\r')"
 
-      if powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$popup_win" -MessageBase64 "$msg_b64" -TimeoutMs "$timeout_ms" >/dev/null 2>&1; then
+      local popup_out
+      popup_out="$(powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$popup_win" -MessageBase64 "$msg_b64" -TimeoutMs "$timeout_ms" -TargetPath "$win_path" -FsGuardScript "$fg_script_win" 2>/dev/null)"
+      if [ $? -eq 0 ]; then
         _fs_guard_audit_log "POPUP_ALLOW" "$win_path"
+        local anchor_path
+        anchor_path="$(NODE_OPTIONS="" node -e '
+          const lines = (process.argv[1] || "").split(/\r?\n/);
+          for (const l of lines) {
+            if (l.startsWith("FSGUARD_POPUP_RESULT:")) {
+              try {
+                const o = JSON.parse(l.slice(21));
+                if (o && o.anchorPath) { process.stdout.write(String(o.anchorPath)); break; }
+              } catch {}
+            }
+          }
+        ' "$popup_out" 2>/dev/null || true)"
+        if [ -n "$anchor_path" ]; then
+          local ready_file ready_win hold_file hold_win
+          ready_file="${TMPDIR:-${TEMP:-/tmp}}/fsguard-anchor-$$-$RANDOM.ready"
+          hold_file="${TMPDIR:-${TEMP:-/tmp}}/fsguard-hold-$$-$RANDOM.lock"
+          : > "$hold_file" 2>/dev/null || true
+          ready_win="$(cygpath -w "$ready_file" 2>/dev/null || printf '%s' "$ready_file")"
+          hold_win="$(cygpath -w "$hold_file" 2>/dev/null || printf '%s' "$hold_file")"
+          powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$anchor_win" -Path "$anchor_path" -ReadyFile "$ready_win" -HoldFile "$hold_win" </dev/null >/dev/null 2>&1 &
+          local apid=$!
+          anchor_pids+=("$apid")
+          anchor_ready_files+=("$ready_file")
+          anchor_hold_files+=("$hold_file")
+          local tries=0
+          while [ ! -f "$ready_file" ] && [ "$tries" -lt 300 ]; do
+            sleep 0.02 2>/dev/null || break
+            tries=$((tries + 1))
+          done
+          command rm -f "$ready_file" 2>/dev/null || true
+        fi
       else
         _fs_guard_audit_log "POPUP_DENY" "$win_path"
+        for hf in "${anchor_hold_files[@]}"; do command rm -f "$hf" 2>/dev/null || true; done
+        for apid in "${anchor_pids[@]}"; do kill "$apid" 2>/dev/null || true; done
+        for rf in "${anchor_ready_files[@]}"; do command rm -f "$rf" 2>/dev/null || true; done
         echo "[FsGuard] 递归删除已被拦截或用户取消: $win_path" >&2
         return 1
       fi
@@ -230,4 +272,15 @@ rm() {
   fi
 
   command rm "$@"
+  local rc=$?
+  for hf in "${anchor_hold_files[@]}"; do
+    command rm -f "$hf" 2>/dev/null || true
+  done
+  for apid in "${anchor_pids[@]}"; do
+    wait "$apid" 2>/dev/null || true
+  done
+  for rf in "${anchor_ready_files[@]}"; do
+    command rm -f "$rf" 2>/dev/null || true
+  done
+  return $rc
 }

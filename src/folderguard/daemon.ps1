@@ -1,8 +1,9 @@
 $ErrorActionPreference = 'SilentlyContinue'
 
-$BaseDir    = if ($env:FOLDERGUARD_DATA_DIR) { $env:FOLDERGUARD_DATA_DIR } else { $PSScriptRoot }
-$ConfigPath = Join-Path $BaseDir 'paths.json'
-$StatePath  = Join-Path $BaseDir 'state.json'
+$BaseDir     = if ($env:FOLDERGUARD_DATA_DIR) { $env:FOLDERGUARD_DATA_DIR } else { $PSScriptRoot }
+$ConfigPath  = Join-Path $BaseDir 'paths.json'
+$TrustedPath = Join-Path $BaseDir 'trusted.json'
+$StatePath   = Join-Path $BaseDir 'state.json'
 $Sentinel   = '.fs-guard-lock'
 $DesktopIni = 'desktop.ini'
 $Marker     = '; FolderGuard'
@@ -21,6 +22,19 @@ using System.Runtime.InteropServices;
 public static class ShellNotify {
   [DllImport("shell32.dll")]
   public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}
+public static class FsGuardDirLock {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern IntPtr CreateFileW(
+    string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+    IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+    uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  [return: MarshalAs(UnmanagedType.Bool)]
+  public static extern bool CloseHandle(IntPtr hObject);
+  public static IntPtr OpenDirNoDelete(string path) {
+    return CreateFileW(path, 0x80000000u, 3u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);
+  }
 }
 "@ -ErrorAction SilentlyContinue
 
@@ -71,6 +85,28 @@ function Notify-ExplorerPath([string]$p) {
 }
 
 $Handles = @{}
+$TrustHandles = @{}
+
+function Release-TrustAnchor([string]$key) {
+  if (-not $TrustHandles.ContainsKey($key)) { return }
+  try { [void][FsGuardDirLock]::CloseHandle($TrustHandles[$key]) } catch {}
+  $TrustHandles.Remove($key)
+}
+
+function Acquire-TrustAnchor([string]$key) {
+  if ($TrustHandles.ContainsKey($key)) { return $true }
+  if (-not (Test-Path -LiteralPath $key -PathType Container)) { return $false }
+  try {
+    $h = [FsGuardDirLock]::OpenDirNoDelete($key)
+    if ($h -ne [IntPtr]::Zero -and $h -ne [IntPtr](-1)) {
+      $TrustHandles[$key] = $h
+      return $true
+    }
+    return $false
+  } catch {
+    return $false
+  }
+}
 
 function Normalize-TargetPath([string]$p) {
   if ([string]::IsNullOrWhiteSpace($p)) { return '' }
@@ -203,8 +239,58 @@ function Sync-Locks([bool]$forceWriteState = $false) {
   }
   $script:HasIncompleteLocks = $incomplete
 
+  $trustStatusMap = @{}
+  $tCfg = @()
+  if (Test-Path -LiteralPath $TrustedPath) {
+    for ($retry = 0; $retry -lt 3; $retry++) {
+      try {
+        $tRaw = Get-Content -LiteralPath $TrustedPath -Raw -Encoding UTF8
+        if (-not [string]::IsNullOrWhiteSpace($tRaw)) {
+          $parsedTrust = $tRaw | ConvertFrom-Json
+          if ($parsedTrust -is [System.Array]) { $tCfg = @($parsedTrust) }
+          elseif ($null -ne $parsedTrust) { $tCfg = @($parsedTrust) }
+        }
+        break
+      } catch {
+        Start-Sleep -Milliseconds 40
+      }
+    }
+  }
+  $desiredTrust = @{}
+  foreach ($entry in $tCfg) {
+    $norm = Normalize-TargetPath $entry.path
+    if ($norm -and $entry.enabled -eq $true) {
+      $desiredTrust[$norm] = $true
+    }
+  }
+  foreach ($existing in @($TrustHandles.Keys)) {
+    if (-not $desiredTrust.ContainsKey($existing)) {
+      Release-TrustAnchor $existing
+    }
+  }
+  foreach ($entry in $tCfg) {
+    $norm = Normalize-TargetPath $entry.path
+    if (-not $norm) { continue }
+    if ($entry.enabled -eq $true) {
+      if ($Handles.ContainsKey($norm)) {
+        $trustStatusMap[$norm] = 'ANCHORED'
+      } else {
+        $okT = Acquire-TrustAnchor $norm
+        if ($okT) {
+          $trustStatusMap[$norm] = 'ANCHORED'
+        } else {
+          $trustStatusMap[$norm] = 'MISSING_OR_UNAVAILABLE'
+          $script:HasIncompleteLocks = $true
+        }
+      }
+    } else {
+      $trustStatusMap[$norm] = 'DISABLED'
+    }
+  }
+
   $sigParts = foreach ($k in ($statusMap.Keys | Sort-Object)) { "$k=$($statusMap[$k])" }
-  $sig = ($sigParts -join '|')
+  $tSigParts = foreach ($k in ($trustStatusMap.Keys | Sort-Object)) { "T:$k=$($trustStatusMap[$k])" }
+  $sig = (($sigParts + $tSigParts) -join '|')
 
   if ($forceWriteState -or ($sig -ne $script:LastLocksSignature)) {
     $state = @{
@@ -212,6 +298,7 @@ function Sync-Locks([bool]$forceWriteState = $false) {
       pidStartTimeUtc = $script:ProcStartTimeUtc
       updatedAt       = (Get-Date).ToString('o')
       locks           = $statusMap
+      trustedLocks    = $trustStatusMap
     }
     try {
       $json = $state | ConvertTo-Json -Depth 4
@@ -225,7 +312,7 @@ Sync-Locks $true
 
 $watcher = New-Object System.IO.FileSystemWatcher
 $watcher.Path = $BaseDir
-$watcher.Filter = 'paths.json'
+$watcher.Filter = '*.json'
 $watcher.NotifyFilter = [System.IO.NotifyFilters]::LastWrite -bor [System.IO.NotifyFilters]::FileName -bor [System.IO.NotifyFilters]::Size
 $watcher.EnableRaisingEvents = $true
 
@@ -233,8 +320,10 @@ try {
   while ($true) {
     $res = $watcher.WaitForChanged([System.IO.WatcherChangeTypes]::All, 60000)
     if (-not $res.TimedOut) {
-      Start-Sleep -Milliseconds 80
-      Sync-Locks $true
+      if ($res.Name -like 'paths.json*' -or $res.Name -like 'trusted.json*') {
+        Start-Sleep -Milliseconds 80
+        Sync-Locks $true
+      }
     } elseif ($script:HasIncompleteLocks) {
       Sync-Locks $false
     }
@@ -242,4 +331,5 @@ try {
 } finally {
   $watcher.Dispose()
   foreach ($k in @($Handles.Keys)) { Release-Lock $k }
+  foreach ($k in @($TrustHandles.Keys)) { Release-TrustAnchor $k }
 }

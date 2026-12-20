@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import fsPromises from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { syncBuiltinESMExports } from 'node:module'
 
@@ -14,6 +14,8 @@ const DATA_DIR = process.env.FOLDERGUARD_DATA_DIR || path.resolve(SELF_DIR, '..'
 const FOLDER_GUARD_CONFIG = path.join(DATA_DIR, 'paths.json')
 const FOLDER_GUARD_TRUSTED = path.join(DATA_DIR, 'trusted.json')
 const POPUP_SCRIPT_PATH = path.join(HOOKS_DIR, 'popup.ps1')
+const ANCHOR_SCRIPT_PATH = path.join(HOOKS_DIR, 'anchor-hold.ps1')
+const FSGUARD_SCRIPT_PATH = path.join(DATA_DIR, 'fs-guard.ps1')
 const AUDIT_LOG_PATH = path.join(HOOKS_DIR, 'audit.log')
 const AUDIT_LOG_MAX_BYTES = 5 * 1024 * 1024
 
@@ -165,7 +167,7 @@ function promptConfirmSync(resolved) {
 
   const msgB64 = Buffer.from(msg, 'utf8').toString('base64')
   try {
-    execFileSync(
+    const out = execFileSync(
       'powershell.exe',
       [
         '-NoProfile',
@@ -180,20 +182,82 @@ function promptConfirmSync(resolved) {
         msgB64,
         '-TimeoutMs',
         String(timeoutMs),
+        '-TargetPath',
+        resolved,
+        '-FsGuardScript',
+        FSGUARD_SCRIPT_PATH,
       ],
       {
-        stdio: 'ignore',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf8',
         timeout: timeoutMs + 10000,
       },
     )
-    return { allowed: true, decision: 'POPUP_ALLOW' }
+    let anchorPath = ''
+    for (const line of String(out || '').split(/\r?\n/)) {
+      if (line.startsWith('FSGUARD_POPUP_RESULT:')) {
+        try {
+          const parsed = JSON.parse(line.slice('FSGUARD_POPUP_RESULT:'.length))
+          if (parsed && parsed.anchorPath) anchorPath = String(parsed.anchorPath)
+        } catch {}
+      }
+    }
+    return { allowed: true, decision: 'POPUP_ALLOW', anchorPath }
   } catch {
-    return { allowed: false, decision: 'POPUP_DENY' }
+    return { allowed: false, decision: 'POPUP_DENY', anchorPath: '' }
+  }
+}
+
+function acquireAnchorSync(anchorPath) {
+  if (!anchorPath || !IS_WIN || !fs.existsSync(ANCHOR_SCRIPT_PATH)) return () => {}
+  const readyFile = path.join(
+    os.tmpdir(),
+    `fsguard-anchor-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.ready`,
+  )
+  let child = null
+  try {
+    child = spawn(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-WindowStyle',
+        'Hidden',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        ANCHOR_SCRIPT_PATH,
+        '-Path',
+        anchorPath,
+        '-ReadyFile',
+        readyFile,
+      ],
+      {
+        stdio: ['pipe', 'ignore', 'ignore'],
+        windowsHide: true,
+      },
+    )
+    const sab = new SharedArrayBuffer(4)
+    const view = new Int32Array(sab)
+    const deadline = Date.now() + 6000
+    while (Date.now() < deadline) {
+      if (fs.existsSync(readyFile)) break
+      if (child.exitCode !== null) break
+      Atomics.wait(view, 0, 0, 20)
+    }
+  } catch {}
+  try { if (fs.existsSync(readyFile)) fs.unlinkSync(readyFile) } catch {}
+  return () => {
+    if (child) {
+      try { child.stdin.end() } catch {}
+      try { child.kill() } catch {}
+    }
+    try { if (fs.existsSync(readyFile)) fs.unlinkSync(readyFile) } catch {}
   }
 }
 
 function enforceGuard(rawPath, options) {
-  if (!options || !options.recursive) return
+  if (!options || !options.recursive) return () => {}
   const resolved = path.resolve(String(rawPath))
   const hardErr = checkHardBlock(rawPath)
   if (hardErr) {
@@ -205,7 +269,7 @@ function enforceGuard(rawPath, options) {
   const autoDecision = classifyAutoAllow(resolved)
   if (autoDecision) {
     writeAuditLog(autoDecision, resolved)
-    return
+    return () => {}
   }
   const res = promptConfirmSync(resolved)
   writeAuditLog(res.decision, resolved)
@@ -214,6 +278,7 @@ function enforceGuard(rawPath, options) {
     err.code = 'EPERM'
     throw err
   }
+  return acquireAnchorSync(res.anchorPath)
 }
 
 try {
@@ -222,8 +287,12 @@ try {
   const origPromisesRm = fsPromises.rm.bind(fsPromises)
 
   fs.rmSync = function guardedRmSync(targetPath, options) {
-    enforceGuard(targetPath, options)
-    return origRmSync(targetPath, options)
+    const releaseAnchor = enforceGuard(targetPath, options)
+    try {
+      return origRmSync(targetPath, options)
+    } finally {
+      releaseAnchor()
+    }
   }
 
   fs.rm = function guardedRm(targetPath, options, callback) {
@@ -233,8 +302,9 @@ try {
       cb = options
       opts = undefined
     }
+    let releaseAnchor = () => {}
     try {
-      enforceGuard(targetPath, opts)
+      releaseAnchor = enforceGuard(targetPath, opts)
     } catch (err) {
       if (typeof cb === 'function') {
         queueMicrotask(() => cb(err))
@@ -242,12 +312,24 @@ try {
       }
       throw err
     }
-    return origRm(targetPath, opts, cb)
+    const wrappedCb = typeof cb === 'function'
+      ? (...args) => { try { releaseAnchor() } finally { cb(...args) } }
+      : () => { releaseAnchor() }
+    try {
+      return origRm(targetPath, opts, wrappedCb)
+    } catch (err) {
+      releaseAnchor()
+      throw err
+    }
   }
 
   fsPromises.rm = async function guardedPromisesRm(targetPath, options) {
-    enforceGuard(targetPath, options)
-    return origPromisesRm(targetPath, options)
+    const releaseAnchor = enforceGuard(targetPath, options)
+    try {
+      return await origPromisesRm(targetPath, options)
+    } finally {
+      releaseAnchor()
+    }
   }
 
   syncBuiltinESMExports()

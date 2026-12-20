@@ -157,11 +157,12 @@ function Invoke-Rollback {
 try {
   Write-Host "[1/6] 复制程序文件到 $InstallDir ..."
   $srcFg = Join-Path $RepoRoot 'src\folderguard'
-  foreach ($ps in @('daemon.ps1', 'fs-guard.ps1', 'popup.ps1', 'vss-snapshot.ps1')) {
+  foreach ($ps in @('daemon.ps1', 'fs-guard.ps1', 'popup.ps1', 'anchor-hold.ps1', 'vss-snapshot.ps1')) {
     $txt = [System.IO.File]::ReadAllText((Join-Path $srcFg $ps), $utf8NoBom)
     [System.IO.File]::WriteAllText((Join-Path $FolderGuardDir $ps), $txt, $utf8Bom)
   }
   [System.IO.File]::WriteAllText((Join-Path $HooksDir 'popup.ps1'), [System.IO.File]::ReadAllText((Join-Path $srcFg 'popup.ps1'), $utf8NoBom), $utf8Bom)
+  [System.IO.File]::WriteAllText((Join-Path $HooksDir 'anchor-hold.ps1'), [System.IO.File]::ReadAllText((Join-Path $srcFg 'anchor-hold.ps1'), $utf8NoBom), $utf8Bom)
   Copy-Item -LiteralPath (Join-Path $srcFg 'fs-guard.cmd') -Destination (Join-Path $FolderGuardDir 'fs-guard.cmd') -Force
 
   $vbsTxt = [System.IO.File]::ReadAllText((Join-Path $srcFg 'menu-action.vbs'), $utf8NoBom)
